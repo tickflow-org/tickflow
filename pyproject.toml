@@ -1,6 +1,6 @@
 [project]
 name = "tickflow"
-version = "0.1.26"
+version = "0.1.27"
 description = "TickFlow Python Client"
 readme = "README.md"
 requires-python = ">=3.9"

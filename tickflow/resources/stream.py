@@ -18,6 +18,7 @@ Usage::
 
     stream.subscribe("quotes", ["600000.SH"])
     stream.subscribe("depth", ["600000.SH"])
+    stream.subscribe_universes("quotes", ["CN_Equity_A"])
     stream.connect()
 """
 
@@ -104,6 +105,7 @@ class MarketStream:
         self._error_handler: Optional[Callable[[str], None]] = None
         # channel -> symbols (pending subscriptions before connect)
         self._pending_subs: Dict[str, Set[str]] = {}
+        self._pending_universes: Dict[str, Set[str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -145,6 +147,23 @@ class MarketStream:
                 self._inner.unsubscribe(channel, symbols), self._loop
             )
 
+    def subscribe_universes(self, channel: Channel, universes: List[str]) -> None:
+        """Subscribe to *channel* for all symbols in *universes*. Safe before or after connect()."""
+        self._pending_universes.setdefault(channel, set()).update(universes)
+        if self._inner and self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self._inner.subscribe_universes(channel, universes), self._loop
+            )
+
+    def unsubscribe_universes(self, channel: Channel, universes: List[str]) -> None:
+        """Unsubscribe *universes* from *channel*."""
+        if channel in self._pending_universes:
+            self._pending_universes[channel] -= set(universes)
+        if self._inner and self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self._inner.unsubscribe_universes(channel, universes), self._loop
+            )
+
     # -- lifecycle --
 
     def connect(self, *, block: bool = True) -> None:
@@ -180,6 +199,7 @@ class MarketStream:
         inner._handlers = dict(self._handlers)
         inner._error_handler = self._error_handler
         inner._subs = {ch: set(s) for ch, s in self._pending_subs.items()}
+        inner._universes = {ch: set(u) for ch, u in self._pending_universes.items()}
         inner._ws = None
         inner._closed = False
         self._inner = inner
@@ -205,6 +225,7 @@ class AsyncMarketStream:
         self._handlers: Dict[str, Callable[[List[Dict[str, Any]]], None]] = {}
         self._error_handler: Optional[Callable[[str], None]] = None
         self._subs: Dict[str, Set[str]] = {}
+        self._universes: Dict[str, Set[str]] = {}
         self._ws: Any = None
         self._closed = False
 
@@ -239,6 +260,23 @@ class AsyncMarketStream:
         if self._ws:
             await self._send(
                 {"op": "unsubscribe", "channel": channel, "symbols": symbols}
+            )
+
+    async def subscribe_universes(self, channel: Channel, universes: List[str]) -> None:
+        """Subscribe to *channel* for all symbols in *universes*."""
+        self._universes.setdefault(channel, set()).update(universes)
+        if self._ws:
+            await self._send(
+                {"op": "subscribe", "channel": channel, "universes": universes}
+            )
+
+    async def unsubscribe_universes(self, channel: Channel, universes: List[str]) -> None:
+        """Unsubscribe *universes* from *channel*."""
+        if channel in self._universes:
+            self._universes[channel] -= set(universes)
+        if self._ws:
+            await self._send(
+                {"op": "unsubscribe", "channel": channel, "universes": universes}
             )
 
     # -- lifecycle --
@@ -286,6 +324,15 @@ class AsyncMarketStream:
                                     "symbols": list(syms),
                                 }
                             )
+                    for ch, unis in self._universes.items():
+                        if unis:
+                            await self._send(
+                                {
+                                    "op": "subscribe",
+                                    "channel": ch,
+                                    "universes": list(unis),
+                                }
+                            )
 
                     async for raw in ws:
                         msg = json.loads(raw)
@@ -296,6 +343,10 @@ class AsyncMarketStream:
                             if handler:
                                 handler(msg.get("data", []))
                         elif op == "subscribed":
+                            if "universes" in msg:
+                                self._universes[msg.get("channel", "quotes")] = set(
+                                    msg["universes"]
+                                )
                             logger.info(
                                 "Subscribed [%s]: %d symbols",
                                 msg.get("channel", "?"),
@@ -303,6 +354,8 @@ class AsyncMarketStream:
                             )
                         elif op == "error":
                             err_msg = msg.get("message", "unknown error")
+                            if msg.get("code"):
+                                err_msg = f"{msg['code']}: {err_msg}"
                             logger.warning("Server error: %s", err_msg)
                             if self._error_handler:
                                 self._error_handler(err_msg)
